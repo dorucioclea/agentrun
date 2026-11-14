@@ -168,22 +168,33 @@ export const noticeId = (runId, type, marker) => `msg_${createHash("sha256").upd
 /** The store in `dir` refusing every write `when` names (a SQLite trigger that aborts it, put in on a connection of the
  *  test's own), as a store that cannot take that write: the webhook's messages (`outbox`) or its setting (`setting`). The
  *  rest of the store is written as ever. Answers its release; the test's end releases it at the latest. */
-export function refusing(t, dir, when) {
+export async function refusing(t, dir, when) {
   const name = `test_refuses_${when}`;
-  // Its schema change waits its turn behind the server's and the runner's writes, however loaded the machine.
-  const db = new DatabaseSync(join(dir, "store.sqlite"), { timeout: 60_000 });
+  // A writer can hold its transaction across an await on this same event loop. SQLite's synchronous busy timeout
+  // would prevent that writer from committing, and stall unrelated webhook deadlines too. Yield while it is busy.
+  const db = new DatabaseSync(join(dir, "store.sqlite"), { timeout: 0 });
+  const exec = async (sql) => {
+    const end = Date.now() + 60_000;
+    for (;;) {
+      try { db.exec(sql); return; }
+      catch (error) {
+        if ((error.errcode & 255) !== 5 || Date.now() >= end) throw error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+  };
   const on = when === "outbox"
     ? [`BEFORE INSERT ON channel_posts WHEN NEW.channel = '${CHANNEL}'`]
     : [`BEFORE INSERT ON settings WHEN NEW.key = '${CHANNEL}'`, `BEFORE UPDATE ON settings WHEN NEW.key = '${CHANNEL}'`];
-  on.forEach((what, i) => db.exec(`CREATE TRIGGER ${name}_${i} ${what} BEGIN SELECT RAISE(ABORT, 'the test refuses this write'); END`));
   let released = false;
-  const release = () => {
+  const release = async () => {
     if (released) return;
+    for (let i = 0; i < on.length; i++) await exec(`DROP TRIGGER IF EXISTS ${name}_${i}`);
     released = true;
-    on.forEach((_, i) => db.exec(`DROP TRIGGER IF EXISTS ${name}_${i}`));
     db.close();
   };
   t.after(release);
+  for (const [i, what] of on.entries()) await exec(`CREATE TRIGGER ${name}_${i} ${what} BEGIN SELECT RAISE(ABORT, 'the test refuses this write'); END`);
   return release;
 }
 
